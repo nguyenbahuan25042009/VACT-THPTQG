@@ -94,9 +94,10 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
         if (!prev || prev.status !== "in_progress") return prev;
         const qid = currentQ?.id;
         const curAtt = qid ? prev.attempts[qid] || makeEmptyAttempt(qid, prev.started_at) : null;
-        const nextAttempts = curAtt && qid
-          ? { ...prev.attempts, [qid]: { ...curAtt, time_spent_sec: curAtt.time_spent_sec + 1 } }
-          : prev.attempts;
+        const nextAttempts =
+          curAtt && qid
+            ? { ...prev.attempts, [qid]: { ...curAtt, time_spent_sec: curAtt.time_spent_sec + 1 } }
+            : prev.attempts;
         const next: ExamSession = {
           ...prev,
           remaining_sec: Math.max(0, prev.remaining_sec - 1),
@@ -118,6 +119,53 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
   }
 
   const currentQuestion = exam?.questions[currentIndex];
+
+  // Keyboard shortcuts for desktop speed (A-D / 1-4 / Left / Right / F)
+  useEffect(() => {
+    if (!exam || !currentQuestion) return;
+    function onKeyDown(e: KeyboardEvent) {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+        return;
+      }
+      const key = e.key.toLowerCase();
+      const map: Record<string, AnswerLetter> = {
+        a: "A",
+        b: "B",
+        c: "C",
+        d: "D",
+        "1": "A",
+        "2": "B",
+        "3": "C",
+        "4": "D"
+      };
+      if (map[key]) {
+        const s = sessionRef.current;
+        if (!s || !currentQuestion) return;
+        const base = s.attempts[currentQuestion.id] || makeEmptyAttempt(currentQuestion.id, s.started_at);
+        persistSession({
+          ...s,
+          attempts: { ...s.attempts, [currentQuestion.id]: { ...base, chosen_answer: map[key] } }
+        });
+      } else if (e.key === "ArrowRight") {
+        setCurrentIndex((i) => Math.min(exam!.questions.length - 1, i + 1));
+      } else if (e.key === "ArrowLeft") {
+        setCurrentIndex((i) => Math.max(0, i - 1));
+      } else if (key === "f") {
+        const s = sessionRef.current;
+        if (!s || !currentQuestion) return;
+        const base = s.attempts[currentQuestion.id] || makeEmptyAttempt(currentQuestion.id, s.started_at);
+        const nextFlag: FlagStatus = base.flag_status === "none" ? "review" : "none";
+        persistSession({
+          ...s,
+          attempts: { ...s.attempts, [currentQuestion.id]: { ...base, flag_status: nextFlag } }
+        });
+      }
+    }
+    window.addEventListener("keydown", onKeyDown);
+    return () => window.removeEventListener("keydown", onKeyDown);
+  }, [exam, currentQuestion]);
+
   const currentPassage = useMemo(() => {
     if (!exam || !currentQuestion?.passage_id) return null;
     return exam.passages.find((p) => p.passage_id === currentQuestion.passage_id) || null;
@@ -140,7 +188,8 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
     );
   }
 
-  const currentAttempt = session.attempts[currentQuestion.id] || makeEmptyAttempt(currentQuestion.id, session.started_at);
+  const currentAttempt =
+    session.attempts[currentQuestion.id] || makeEmptyAttempt(currentQuestion.id, session.started_at);
   const answeredCount = Object.values(session.attempts).filter((a) => Boolean(a.chosen_answer)).length;
   const passageHighlights = currentPassage ? session.passage_highlights[currentPassage.passage_id] || [] : [];
 
@@ -164,7 +213,6 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
     if (!session || !currentPassage || !currentQuestion) return;
     const pid = currentPassage.passage_id;
     const nextSpans = [...(session.passage_highlights[pid] || []), span];
-    // Sync highlights into all attempts belonging to this passage cluster as well
     const nextAttempts = { ...session.attempts };
     exam?.questions.forEach((q) => {
       if (q.passage_id === pid) {
@@ -200,11 +248,13 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
 
   async function handleSubmit() {
     if (!exam || !session) return;
-    if (!confirm(`Bạn đã làm ${answeredCount}/${exam.questions.length} câu. Xác nhận nộp bài và chấm điểm?`)) return;
+    if (!confirm(`Bạn đã làm ${answeredCount}/${exam.questions.length} câu. Xác nhận nộp bài và chấm điểm?`))
+      return;
 
     const nowIso = new Date().toISOString();
     const gradedAttempts: Record<string, AttemptResult> = {};
-    const byTopic: Record<string, Array<{ question: typeof exam.questions[number]; attempt: AttemptResult }>> = {};
+    const byTopic: Record<string, Array<{ question: (typeof exam.questions)[number]; attempt: AttemptResult }>> =
+      {};
 
     for (const q of exam.questions) {
       const raw = session.attempts[q.id] || makeEmptyAttempt(q.id, nowIso);
@@ -233,7 +283,6 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
     };
     await db.sessions.put(finished);
 
-    // Update IRT-inspired Bayesian/Elo theta per topic
     for (const [topic, items] of Object.entries(byTopic)) {
       const existing = await db.thetas.get(topic);
       const updated = updateTopicTheta(existing, topic, items, nowIso);
@@ -270,6 +319,11 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
           clusterQuestionNumbers={clusterQuestionNumbers}
           highlights={passageHighlights}
           activeColor={activeColor}
+          chosenAnswer={currentAttempt.chosen_answer}
+          flagStatus={currentAttempt.flag_status}
+          onSelectAnswer={handleSelectAnswer}
+          onSelectColor={setActiveColor}
+          onJumpToNumber={(num) => setCurrentIndex(Math.max(0, Math.min(exam.questions.length - 1, num - 1)))}
           onAddHighlight={handleAddHighlight}
           onRemoveHighlight={handleRemoveHighlight}
           onClearHighlights={handleClearHighlights}
@@ -278,11 +332,15 @@ export default function ExamRunnerPage({ params }: { params: Promise<{ examId: s
         />
         <AnswerControlPane
           attempt={currentAttempt}
+          questionNumber={currentIndex + 1}
+          totalQuestions={exam.questions.length}
           activeColor={activeColor}
           onSelectAnswer={handleSelectAnswer}
           onSelectColor={setActiveColor}
           onChangeFlag={(flag_status: FlagStatus) => updateAttempt({ flag_status })}
           onChangeNote={(note: string) => updateAttempt({ note })}
+          onPrev={() => setCurrentIndex((i) => Math.max(0, i - 1))}
+          onNext={() => setCurrentIndex((i) => Math.min(exam.questions.length - 1, i + 1))}
         />
       </div>
     </div>
